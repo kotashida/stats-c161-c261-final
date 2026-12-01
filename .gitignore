@@ -1,0 +1,41 @@
+# Secrets — never commit (keep only .env.example)
+.env
+.env.*
+!.env.example
+
+# Non-runtime starter files (keep local, exclude from GitHub)
+GAMES.md
+examples/
+scripts/
+tests/
+
+# Local match logs & transcripts
+match_logs/
+*.log
+
+# Smoke test backup
+agent/agent.py.smoke_test_backup
+
+# Python & virtualenvs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Test & linter caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS / Editor / OneDrive clutter
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
