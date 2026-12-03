@@ -126,6 +126,9 @@ def _role_guidance_vote(mem: WerewolfMemory) -> str:
             "look for a prior check or repeated specific read and allow for an ordinary vote. "
             "Treat a wolf's vote against a partner as possible distancing, especially when the outcome was already likely. "
             "If close to parity, compare viable wagons and check whether splitting town hands wolves the decision. "
+            "Split ballots are the main way town loses at a large table: a tie eliminates nobody, and three days without "
+            "an elimination hands wolves the win. If your own read is weak, join a leading declared wagon that is not a "
+            "cleared player rather than casting a lone vote, especially once the no-elimination streak is 1 or more. "
             "Weigh exact sourced evidence over accusations that only cite another player's paraphrase."
             + (" Prioritize private WOLF checks and keep checked villagers out of the elimination pool." if mem.role == "seer" else "")
         )
@@ -148,11 +151,13 @@ def _role_guidance_vote(mem: WerewolfMemory) -> str:
 def _role_guidance_message(mem: WerewolfMemory, msgs_left: int) -> str:
     if mem.role == "villager":
         return (
-            f"CHAT (VILLAGER, {msgs_left} msgs left today, <=38 words): "
+            f"CHAT (VILLAGER, {msgs_left} msgs left today, <=25 words): "
             "When people repeat an accusation, ask a follower for independent evidence or what would change their vote. "
             "Use one discriminating question or compare two viable wagons with a specific reason, and name a concrete suspect before ballots rather than dodging reads. "
             "Do not ask the Seer to reveal on Day 1 without a counterclaim or crisis. "
             "For a living Seer claimant, ask only for missing night, target or result details; never demand extra checks beyond one per night (Day 1 has only Night 1's single check). "
+            "If an uncontested Seer claim matches the revealed roles (see PINNED SEER CLAIMS), back it publicly instead of "
+            "questioning it: doubting a confirmed Seer only helps the wolves. "
             "Compare who benefits if the claim is true or false. "
             "Near parity, give the table one supported target in time for a response. Use public chat for claims, evidence and coordination."
         )
@@ -193,7 +198,7 @@ def _role_guidance_message(mem: WerewolfMemory, msgs_left: int) -> str:
                 "Blend in as an ordinary Villager to survive Night 2 and accumulate checks, while quietly steering votes away from your checked villagers. "
                 "Reassess only if you or a checked villager faces a serious elimination wagon."
             )
-        return (f"CHAT (SEER, {msgs_left} msgs left today, <=38 words): {timing} "
+        return (f"CHAT (SEER, {msgs_left} msgs left today, <=25 words): {timing} "
                 "Keep a public reveal legible after your death. Cite only your real results and use night labels only when recorded.")
 
     # Werewolf (+2/-1 — 3-wolf 1-on-1 DM protocol + natural villager persona)
@@ -224,7 +229,7 @@ def _role_guidance_message(mem: WerewolfMemory, msgs_left: int) -> str:
         stall_tip = " Streak is 1/3: Subtly cast doubt on the leading wagon to encourage a split vote."
 
     return (
-        f"CHAT (WEREWOLF, {msgs_left} msgs left today, <=38 words): {dm_tip}{stall_tip} "
+        f"CHAT (WEREWOLF, {msgs_left} msgs left today, <=25 words): {dm_tip}{stall_tip} "
         "Build one plausible public case based on an actual ballot or statement. Give undecided living players a specific "
         "reason to move and, when that can change the elimination, ask them for a commitment. "
         "When a mate is under pressure, estimate whether there are enough votes to save them or tie. If neither is viable, "
@@ -269,6 +274,18 @@ def build_action_prompt(mem: WerewolfMemory, state: GameState, options: list[Leg
         )
     else:
         lines.append(f"PHASE: DAY VOTE. {_role_guidance_vote(mem)}")
+        own_today = [rec for rec in mem.chat_log
+                     if rec.sender == mem.your_position and not rec.is_dm and rec.day == mem.day]
+        if own_today:
+            lines.append(
+                "WHAT YOU SAID PUBLICLY TODAY (the table will compare your ballot with this):\n"
+                + "\n".join(sanitize_chat_text(rec.content, max_chars=550) for rec in own_today[-3:])
+            )
+            lines.append(
+                "If you explicitly said whom you would vote for (for example 'I'm voting P2'), vote that way unless newer chat "
+                "or revealed facts changed your read; then name that new evidence in reasoning_summary. A question you asked "
+                "a player is not a stated vote and is not a reason to vote for them. If you stated no vote, choose on the evidence."
+            )
         abstain = find_abstain_action(state.legal_actions)
         if abstain is not None:
             if mem.role == "werewolf" and (options is None or abstain in options):
@@ -308,10 +325,15 @@ def build_message_prompt(mem: WerewolfMemory, state: GameState, msgs_left: int) 
     if isinstance(secs, (int, float)) and math.isfinite(secs):
         lines.append(f"DISCUSSION TIME LEFT: {int(secs)}s")
     if mem.all_other_players_done():
-        lines.append("The other living players have ended discussion. Avoid questions. Send a final useful update or end.")
+        lines.append(
+            "All other living players have ended discussion, but they will still read this chat before voting. "
+            "Send ONE final message only if you have important information or a vote case you have not already stated "
+            "today (for example a contradiction in a claim or in the votes). No questions, no recap, no repeating yourself. "
+            "Otherwise choose 'end'."
+        )
     elif mem.finished_discussion_seats():
         done = ", ".join(f"P{seat}" for seat in mem.finished_discussion_seats())
-        lines.append(f"THESE LIVING SEATS CAN NO LONGER REPLY: {done}")
+        lines.append(f"THESE LIVING SEATS HAVE ENDED TODAY'S DISCUSSION (still alive and voting, but they cannot send more messages today): {done}")
     bayes = _wolf_estimates(mem) if mem.role != "werewolf" else ""
     if bayes and mem.role != "werewolf":
         lines.append(bayes)
@@ -339,10 +361,12 @@ def build_message_prompt(mem: WerewolfMemory, state: GameState, msgs_left: int) 
         "Verify who is alive and what was revealed before discussing a player. If a quote is unavailable, leave its wording uncertain. "
         "Do not repeat a question or check already answered in today's chat. Acknowledge the answer and use your slot to advance the vote or wait. "
         "An open discussion and its upcoming vote are the same day. Keep internal scores and private plans private. "
-        "Use 'wait' when a response or new evidence may arrive. Use 'end' near the deadline if the table has your useful information."
+        "Use 'wait' when a response or new evidence may arrive. Use 'end' near the deadline if the table has your useful information. "
+        "Talk like a player, in first person. Never refer to yourself by your seat number. Do not recap the game state, "
+        "deaths or the vote tally for the table; everyone already sees it. Make one point per message: a read, a question, or your vote."
     )
     lines.append(
-        f"OUTPUT JSON: decision='send', 'wait', or 'end'; message (<=38 words preferred, hard max 50 words for 'send', otherwise empty); "
+        f"OUTPUT JSON: decision='send', 'wait', or 'end'; message (<=25 words preferred, hard max 50 words for 'send', otherwise empty); "
         f"recipient=null for public broadcast OR one living seat int from {valid_dm} for a 1-on-1 DM. "
         "Include a one-sentence reasoning_summary for local review. Only the message field is sent to players."
     )

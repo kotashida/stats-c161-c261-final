@@ -989,6 +989,19 @@ def is_grounded(mon: dict[str, Any] | None, types: Iterable[str]) -> bool:
     return True
 
 
+# Abilities that turn Normal-type moves into another type with a 1.2x power boost.
+ATE_ABILITIES = {"pixilate": "fairy", "aerilate": "flying", "refrigerate": "ice", "galvanize": "electric"}
+
+
+def ate_converted_type(move_id: str, move_type: str | None, attacker: dict[str, Any] | None) -> str | None:
+    """Return the converted type for a Normal move used by a Pixilate/Aerilate/etc. user, else None."""
+    if not isinstance(attacker, dict) or normalize_type(move_type) != "normal":
+        return None
+    if normalize_id(move_id) in ("weatherball", "terrainpulse", "naturalgift", "judgment", "multiattack", "technoblast"):
+        return None
+    return ATE_ABILITIES.get(normalize_id(attacker.get("ability")))
+
+
 def check_move_immunity(
     move_id: str,
     move_type: str | None,
@@ -1004,7 +1017,7 @@ def check_move_immunity(
 ) -> str | None:
     """Return a short immunity reason string if the move is blocked/0x, else ``None``."""
     mid = normalize_id(move_id)
-    mtype = normalize_type(move_type)
+    mtype = normalize_type(ate_converted_type(mid, move_type, attacker) or move_type)
     cat = str(category or "").lower()
     atk_ab = normalize_id(attacker.get("ability")) if isinstance(attacker, dict) else ""
     def_ab = normalize_id(defender.get("ability")) if isinstance(defender, dict) else ""
@@ -1141,6 +1154,11 @@ def estimate_damage_pct(
         wb_type, wb_bp = _effective_weather_ball_type(weather)
         mtype = wb_type
         bp = wb_bp
+
+    ate_type = ate_converted_type(mid, mtype, attacker)
+    if ate_type and bp > 0:
+        mtype = ate_type
+        bp *= 1.2
 
     if bp <= 0 or cat.startswith("stat"):
         imm = check_move_immunity(

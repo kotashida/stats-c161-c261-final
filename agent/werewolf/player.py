@@ -31,14 +31,15 @@ from agent.llm import (
 from .memory import WerewolfMemory, _normalize_chat, find_abstain_action, pack_relation_targets
 from .prompts import WEREWOLF_SYSTEM_PROMPT, build_action_prompt, build_message_prompt
 
-MAX_MESSAGES_PER_DAY = 5
+MAX_MESSAGES_PER_DAY = 3  # was 5: fewer, spaced-out messages so the agent doesn't dominate the table
 MAX_MESSAGE_WORDS = 50
 MAX_ATTEMPTS = 2
 MIN_MESSAGING_SECONDS_TO_SPEAK = 8.0
-ACTION_TIMEOUT_SECONDS = 30.0
+ACTION_TIMEOUT_SECONDS = 20.0  # was 30.0: tournaments may set a 30s turn limit; timing out means an auto-abstain
 MESSAGE_MAX_TIMEOUT_SECONDS = 18.0
 MESSAGE_MIN_TIMEOUT_SECONDS = 3.0
-DISCUSSION_RECONSIDER_SECONDS = 8.0
+DISCUSSION_RECONSIDER_SECONDS = 20.0  # was 8.0: wait longer for replies before speaking again
+URGENT_REPLY_COOLDOWN_SECONDS = 12.0  # min gap between replies to 'urgent' chat (claims, pile-ons)
 
 
 def _env_effort(var_name: str, default: str) -> str:
@@ -119,6 +120,10 @@ class WerewolfPlayer:
         self._sent_messages: dict[int, set[tuple[str, tuple[int, ...]]]] = {}
         self._waiting_since: tuple[int, int, float] | None = None
         self._last_send_seconds: tuple[int, float] | None = None
+        # Wolf checks this Seer has already announced publicly (recorded at send time, not parsed from chat).
+        self._announced_wolves: set[int] = set()
+        self._last_send_clock: tuple[int, float] | None = None  # (day, local clock) of our last send
+        self._final_word_day: int | None = None  # day we used our one message after everyone else ended
         self.action_calls = 0
         self.message_calls = 0
         self.fallbacks = 0
@@ -397,6 +402,10 @@ class WerewolfPlayer:
             if secs_left is not None:
                 self._last_send_seconds = (self.memory.day, secs_left - (self._clock() - started))
             self.memory.pending_own_message = (self.memory.day, value.content, tuple(value.recipients))
+            self._record_announced_wolves(value)
+            self._last_send_clock = (self.memory.day, self._clock())
+            if not listen_possible:
+                self._final_word_day = self.memory.day
             sent_messages.add(_message_key(value.content, value.recipients))
             target = f"DM->P{value.recipients[0]}" if value.recipients else "ALL"
             self._file_log(
@@ -404,6 +413,16 @@ class WerewolfPlayer:
             )
             self._log(f"[werewolf] D{self.memory.day} SEND -> {target} ({elapsed:.2f}s, {msgs_left - 1} left): {value.content}")
             return finish(value, reason)
+
+        if not listen_possible:
+            # Everyone else has ended discussion: no one will reply, so don't post a closing monologue.
+            reveal = self._seer_reveal_fallback()
+            if reveal is not None and _message_key(reveal.content, reveal.recipients) not in sent_messages:
+                return finish_send(reveal, "seer_reveal_before_ending", 0)
+            if self._final_word_day == self.memory.day:
+                self._log(f"[werewolf] D{self.memory.day} END DISCUSSION (all other players have ended)")
+                return finish(TERMINATE_MESSAGING, "other_players_ended")
+            # Otherwise let the model decide whether one final message is worth sending (they still read it before voting).
 
         if secs_left is not None and secs_left < MIN_MESSAGING_SECONDS_TO_SPEAK:
             if secs_left - (self._clock() - started) >= 3:
@@ -538,13 +557,30 @@ class WerewolfPlayer:
                     actual = f"voted P{votes[voter]}" if votes[voter] is not None else "abstained"
                     raise WerewolfValidationError(f"Resolved Day {day} ballot: P{voter} {actual}. Revise the vote attribution.")
 
+    def _record_announced_wolves(self, value: SendMessage) -> None:
+        if self.memory.role != "seer" or value.recipients:
+            return
+        text = value.content.lower()
+        if "wolf" not in text:
+            return
+        for seat in self.memory.proven_wolves():
+            if re.search(rf"\b(?:p|player)\s?{seat}\b", text):
+                self._announced_wolves.add(seat)
+
+    def _has_unannounced_wolf(self) -> bool:
+        mem = self.memory
+        claim = mem.seer_claims.get(mem.your_position)
+        return any(
+            seat not in self._announced_wolves and (claim is None or claim.checks.get(seat) != "wolf")
+            for seat in mem.proven_wolves()
+        )
+
     def _seer_reveal_fallback(self) -> SendMessage | None:
         mem = self.memory
         if mem.role != "seer":
             return None
         wolves = sorted(mem.proven_wolves())
-        published = mem.seer_claims.get(mem.your_position)
-        if not wolves or (published and all(published.checks.get(s) == "wolf" for s in wolves)):
+        if not wolves or not self._has_unannounced_wolf():
             return None
         checks = mem.compact_private_checks(uppercase=False)
         return SendMessage(f"Seer here. My checks: {checks}. Vote P{wolves[0]}.")
@@ -553,20 +589,25 @@ class WerewolfPlayer:
         mem = self.memory
         if secs_left is None or secs_left <= 12:
             return None
-        if mem.role == "seer":
-            claim = mem.seer_claims.get(mem.your_position)
-            if any(claim is None or claim.checks.get(seat) != "wolf" for seat in mem.proven_wolves()):
-                return None
+        if mem.role == "seer" and self._has_unannounced_wolf():
+            return None
         urgent = mem.has_urgent_trigger(reserve=True)
         if self._waiting_since and not urgent:
             day, last_seq, last_time = self._waiting_since
             if day == mem.day and mem.last_chat_seq <= last_seq and self._clock() - last_time < DISCUSSION_RECONSIDER_SECONDS:
                 return "awaiting_new_chat"
         if urgent:
+            # In a pile-on or a burst of repeated claims, every new line looks urgent. Answer once,
+            # then give the table time to react instead of spending every message in a few seconds.
+            # Timed with our own clock: the server's countdown is whole seconds and can't measure short gaps.
+            if self._last_send_clock is not None and secs_left > 20:
+                day, sent_at = self._last_send_clock
+                if day == mem.day and self._clock() - sent_at < URGENT_REPLY_COOLDOWN_SECONDS:
+                    return "urgent_cooldown"
             return None
-        if self._last_send_seconds is not None and secs_left > 35 and mem.pending_own_message is None:
-            day, previous_seconds = self._last_send_seconds
-            if day == mem.day and 0 <= previous_seconds - secs_left < DISCUSSION_RECONSIDER_SECONDS:
+        if self._last_send_clock is not None and secs_left > 35 and mem.pending_own_message is None:
+            day, sent_at = self._last_send_clock
+            if day == mem.day and self._clock() - sent_at < DISCUSSION_RECONSIDER_SECONDS:
                 return "allowing_time_for_replies"
         if mem.role == "villager" and mem.day == 1 and secs_left > 105 and not mem.new_messages_since_last_send():
             return "opening_without_evidence"

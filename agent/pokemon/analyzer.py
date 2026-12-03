@@ -19,6 +19,7 @@ from .damage_calc import (
     STAT_DROP_IMMUNE_ABILITIES,
     TYPE_BOOST_ITEMS,
     UNSEEN_BYPASS_PROTECT,
+    ate_converted_type,
     check_move_immunity,
     effective_speed,
     estimate_damage_pct,
@@ -421,6 +422,7 @@ def _has_4x_weakness_to_opp(cand: dict[str, Any], cand_types: tuple[str, ...], o
         move_types: set[str] = set()
         for mv in om.get("moves") or []:
             mt, _, bp, _ = move_profile(mv)
+            mt = ate_converted_type(mv if isinstance(mv, str) else "", mt, om) or mt
             if bp > 0 and mt:
                 move_types.add(mt)
         if not move_types:
@@ -2191,6 +2193,27 @@ def _incoming_attacks(
     return attacks
 
 
+# Chance a Pokemon acts this turn given its status: asleep (wakes after 1-3 turns), frozen (20% thaw),
+# paralyzed (25% full paralysis). Used for our own actives and for predicting opponent attacks.
+def _status_act_chance(mon: dict[str, Any] | None) -> float:
+    status = normalize_id((mon or {}).get("status"))
+    if status in ("slp", "sleep", "asleep"):
+        return 0.33
+    if status in ("frz", "freeze", "frozen"):
+        return 0.2
+    if status in ("par", "paralysis", "paralyzed"):
+        return 0.75
+    return 1.0
+
+
+# Berries that heal mid-turn: (heal %, HP % at or below which they trigger).
+_HEAL_BERRIES = {
+    "sitrusberry": (25.0, 50.0),
+    "wikiberry": (33.3, 25.0), "figyberry": (33.3, 25.0), "aguavberry": (33.3, 25.0),
+    "iapapaberry": (33.3, 25.0), "magoberry": (33.3, 25.0),
+}
+
+
 def _joint_hit_value(
     first: dict[str, Any],
     second: dict[str, Any],
@@ -2249,6 +2272,7 @@ def _joint_hit_value(
             second_hit_scale_if_1_first = 2.0
 
     p0_first = _acts_before(first, second.get("priority", 0), second.get("speed", 0), trick_room) if (hit_0 and hit_1) else 1.0
+    berry_heal, berry_trigger = _HEAL_BERRIES.get(normalize_id(foe.get("item")), (0.0, 0.0))
 
     for damage_0, p0 in outcomes(hit_0, action_chances[0], second):
         for damage_1, p1 in outcomes(hit_1, action_chances[1], first):
@@ -2262,8 +2286,14 @@ def _joint_hit_value(
                 )
             else:
                 eff_total = damage_0 + damage_1
-            value += chance * min(hp, eff_total)
-            if eff_total >= hp:
+            # A berry that triggers after the first hit heals before the second one lands.
+            heal = 0.0
+            if berry_heal and damage_0 > 0.0 and damage_1 > 0.0:
+                def triggers(first_damage: float) -> float:
+                    return float(first_damage < hp and hp - first_damage <= berry_trigger)
+                heal = berry_heal * (p0_first * triggers(damage_0) + (1.0 - p0_first) * triggers(damage_1))
+            value += chance * min(hp, max(0.0, eff_total - heal))
+            if eff_total >= hp + heal:
                 ko += chance
                 early_ko += chance * max(
                     fast_0 if damage_0 >= hp else 0.0,
@@ -2300,6 +2330,9 @@ def _score_exchange(
     )
     chances = [1.0, 1.0]
     power_factors = [1.0, 1.0]
+    for i, cand in enumerate(ordered_pair):
+        if slot_mons[i] is not None and cand["payload"]["type"] == "move":
+            chances[i] *= _status_act_chance(slot_mons[i])
 
     def earlier_hits(pos: int, priority: int, speed: int, chance: list[float]) -> float:
         damage = 0.0
@@ -2364,10 +2397,11 @@ def _score_exchange(
                 pos = foe.get("_board_position", idx)
                 speed = foe_speeds[pos]
                 attacks, _, flinch = incoming[i, species, pos]
+                foe_act = _status_act_chance(foe)
                 if flinch:
                     before = 1.0 - _acts_before(cand, 3, speed, trick_room)
                     stopped = interrupts(pos, 3, speed, [1.0, 1.0])
-                    chances[i] *= 1.0 - 0.65 * before * (1.0 - stopped)
+                    chances[i] *= 1.0 - 0.65 * foe_act * before * (1.0 - stopped)
                 foe_hp = hp_percent(foe)
                 foe_hp = 100.0 if foe_hp is None else foe_hp
                 best = (0.0, 0.0)
@@ -2377,7 +2411,7 @@ def _score_exchange(
                         continue
                     chip = earlier_hits(pos, priority, speed, [1.0, 1.0])
                     damage = reduced_damage(foe, pos, move, priority, speed, damage, chip, foe_hp, [1.0, 1.0])
-                    chance = before * accuracy * (1.0 - interrupts(pos, priority, speed, [1.0, 1.0]))
+                    chance = before * accuracy * foe_act * (1.0 - interrupts(pos, priority, speed, [1.0, 1.0]))
                     chance *= 1.0 - guarded(priority, speed, spread, [1.0, 1.0])
                     # Smooth around damage rolls and ties instead of assuming a guaranteed stop.
                     chance *= min(1.0, max(0.0, (foe_hp * 1.08 - chip) / max(1.0, foe_hp * 0.16)))
@@ -2412,6 +2446,7 @@ def _score_exchange(
         dict(ordered, hits=pair[i].get("hits", {})) for i, ordered in enumerate(ordered_pair)
     )
     all_kos_by_pos: dict[int, float] = {}
+    value_by_pos: dict[int, float] = {}
     for idx, foe in enumerate(opp_actives, 1):
         pos = foe.get("_board_position", idx)
         blocking_priority = tuple(
@@ -2424,8 +2459,48 @@ def _score_exchange(
         )
         adjustment += value
         all_kos_by_pos[pos] = ko
+        value_by_pos[pos] = value
         if ko >= 0.25:
             notes.append(f"KO[{pos}]~{ko:.0%} (before foe ~{early:.0%})")
+
+    # Focus fire into Protect wastes both attacks. When both slots hit the same foe that is likely to
+    # Protect this turn, keep part of that line's value in doubt. Kept modest: focusing for a KO is often right.
+    for idx, foe in enumerate(opp_actives, 1):
+        pos = foe.get("_board_position", idx)
+        protect_prob = float(foe.get("_protect_prob", 0.0) or 0.0)
+        if protect_prob <= 0.0 or not all(cand.get("hits", {}).get(pos) for cand in pair):
+            continue
+        if any(cand.get("move") == "fakeout" for cand in pair) and foe.get("_fresh_on_field"):
+            protect_prob = max(protect_prob, 0.45)  # Protect is the standard answer to Fake Out on a fresh lead
+        penalty = 0.6 * protect_prob * max(0.0, value_by_pos.get(pos, 0.0))
+        if penalty > 0.5:
+            adjustment -= penalty
+            notes.append(f"FOCUS-INTO-PROTECT?[{pos}]~{protect_prob:.0%}")
+
+    # Stamina raises Defense +1 for every damaging hit, permanently. Each non-KO hit makes the holder's
+    # future Body Press stronger and our later physical attacks weaker, so charge for the boosts handed over.
+    for idx, foe in enumerate(opp_actives, 1):
+        pos = foe.get("_board_position", idx)
+        if normalize_id(foe.get("ability")) != "stamina":
+            continue
+        room = 6 - extract_boosts(foe).get("def", 0)
+        if room <= 0:
+            continue
+        not_ko = 1.0 - all_kos_by_pos.get(pos, 0.0)
+        has_body_press = "bodypress" in {normalize_id(m) for m in _card_move_names(foe)}
+        for i, cand in enumerate(pair):
+            hit = cand.get("hits", {}).get(pos)
+            if not hit or hit[1] <= 0:
+                continue
+            low, high, accuracy = hit
+            boosts = min(room, max(1, int(cand.get("hit_count", 1) or 1)))
+            per_boost = 10.0 + (8.0 if (low + high) / 2.0 < 25.0 else 0.0)  # weak hits: boost for little damage
+            if has_body_press:
+                per_boost *= 1.5
+            penalty = per_boost * boosts * accuracy * chances[i] * not_ko
+            if penalty > 0.5:
+                adjustment -= penalty
+                notes.append(f"s{i}:FEEDS-STAMINA(+{boosts}Def)")
 
     if not replacement:
         for i, cand in enumerate(pair):
@@ -2440,6 +2515,7 @@ def _score_exchange(
                 pos = foe.get("_board_position", idx)
                 speed = foe_speeds[pos]
                 attacks, _, _ = incoming[i, species, pos]
+                foe_act = _status_act_chance(foe)
                 foe_hp = hp_percent(foe)
                 foe_hp = 100.0 if foe_hp is None else foe_hp
                 worst = 0.0
@@ -2458,7 +2534,7 @@ def _score_exchange(
                     hp_after_recoil = max(1.0, hp - cand.get("recoil", 0.0) * chances[i])
                     ko_value = 46.0 * min(1.0, max(0.0, (damage / hp_after_recoil - 0.90) / 0.20))
                     prot_mult = 1.0 if bypasses_protect else (1.0 - prot_chance)
-                    worst = max(worst, (min(hp, damage) + ko_value) * accuracy * (1.0 - stopped) * prot_mult)
+                    worst = max(worst, (min(hp, damage) + ko_value) * accuracy * foe_act * (1.0 - stopped) * prot_mult)
                 threats.append(worst)
             pressure = sum(threats)
             adjustment -= 0.80 * pressure + cand.get("protect_survival", 0.0)
@@ -2484,6 +2560,17 @@ def rank_joint_doubles_lines(
         _enumerate_slot_candidates(i, slots, my_actives, my_bench, opp_actives, field, memory, last_protected[i])
         for i in (0, 1)
     ]
+    for foe in opp_actives:
+        species = foe.get("species")
+        moves = {normalize_id(m) for m in _card_move_names(foe)}
+        fresh = bool(memory.entered_this_turn(species, is_mine=False)) if memory else field.get("turn") in (None, 1)
+        foe["_fresh_on_field"] = fresh
+        if not moves & _PERSONAL_PROTECT or _status_act_chance(foe) < 0.5:
+            foe["_protect_prob"] = 0.0
+        elif memory is not None and memory.opp_protect_count(species) > 0:
+            foe["_protect_prob"] = 0.1  # just protected: a repeat only works 1/3 of the time
+        else:
+            foe["_protect_prob"] = 0.3 if fresh else 0.2
 
     slot_mons: list[dict[str, Any] | None] = []
     for i in (0, 1):
@@ -2843,7 +2930,8 @@ def build_doubles_prompt(
                             opp_info = _find_mon_info(tsp, opp_actives)
                             def_types = _mon_types(opp_info, tsp)
                             if bp and mtype:
-                                mult = 2.0 * type_effectiveness(mtype, set(def_types) - {"water"}) if (nid == "freezedry" and "water" in def_types) else type_effectiveness(mtype, def_types)
+                                eff_type = ate_converted_type(mid, mtype, active_info) or mtype
+                                mult = 2.0 * type_effectiveness(eff_type, set(def_types) - {"water"}) if (nid == "freezedry" and "water" in def_types) else type_effectiveness(eff_type, def_types)
                                 lo_d, hi_d, dtag = estimate_damage_pct(
                                     move_id=mid, base_power=bp, move_type=mtype, category=cat,
                                     attacker=active_info, attacker_types=atk_types,
